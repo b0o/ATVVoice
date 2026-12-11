@@ -67,6 +67,10 @@ impl ProtocolV10 {
 }
 
 impl Protocol for ProtocolV10 {
+    fn interaction_model(&self) -> InteractionModel {
+        self.interaction_model
+    }
+
     fn version(&self) -> ProtocolVersion {
         ProtocolVersion::V1_0
     }

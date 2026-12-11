@@ -13,6 +13,14 @@ pub trait Protocol: Send {
     /// Protocol version this implementation speaks.
     fn version(&self) -> ProtocolVersion;
 
+    /// Interaction model the remote reported in `CAPS_RESP`.
+    ///
+    /// `OnRequest` devices drive the session with `START_SEARCH` commands, so a
+    /// `START_SEARCH` while streaming means "stop". Hold/press-to-talk devices
+    /// open the stream themselves and send `START_SEARCH` beside every press, so
+    /// there it is informational only.
+    fn interaction_model(&self) -> InteractionModel;
+
     /// Build MIC_OPEN command bytes.
     fn mic_open_cmd(&self) -> Vec<u8>;
 

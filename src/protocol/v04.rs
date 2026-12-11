@@ -71,6 +71,11 @@ impl ProtocolV04 {
 }
 
 impl Protocol for ProtocolV04 {
+    fn interaction_model(&self) -> InteractionModel {
+        // v0.4 has no interaction-model field; its remotes are all request-driven.
+        InteractionModel::OnRequest
+    }
+
     fn version(&self) -> ProtocolVersion {
         ProtocolVersion::V0_4
     }
