@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio::time::{self, Instant};
 
 use crate::consumer;
-use crate::protocol::types::{AudioFrame, AudioStopReason, CtlEvent, StreamId};
+use crate::protocol::types::{AudioFrame, AudioStopReason, CtlEvent, InteractionModel, StreamId};
 use crate::protocol::Protocol;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +215,27 @@ pub async fn run_session(
                     CtlEvent::StartSearch => {
                         tracing::info!("START_SEARCH (state={:?})", state);
 
+                        // A hold-to-talk remote sends AUDIO_START just before every
+                        // START_SEARCH, so on those devices a START_SEARCH that arrives
+                        // while already streaming is the search prompt that accompanies
+                        // the press, not a toggle-off. Toggle remotes (OnRequest) send
+                        // START_SEARCH as the command itself and must still close here.
+                        // The interaction model, not timing, separates the two:
+                        // Chromecast reports HoldToTalk, the v0.4 toggle remotes report
+                        // OnRequest.
+                        if state == State::Streaming
+                            && !matches!(
+                                protocol.interaction_model(),
+                                InteractionModel::OnRequest
+                            )
+                        {
+                            tracing::debug!(
+                                "START_SEARCH while streaming on a hold-to-talk remote; \
+                                 it accompanies the press, not a stop"
+                            );
+                            continue;
+                        }
+
                         if state == State::Streaming || state == State::Opening {
                             // Toggle: second press stops streaming
                             let sid = current_stream_id.unwrap_or(StreamId::MIC_OPEN);
@@ -385,6 +406,7 @@ mod tests {
         AudioFrameSize, Capabilities, Codecs, InteractionModel, ProtocolVersion,
     };
     use crate::protocol::v04::ProtocolV04;
+    use crate::protocol::v10::ProtocolV10;
     use tokio::sync::mpsc as tokio_mpsc;
     use tokio::sync::Mutex;
     use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -1368,7 +1390,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_htt_button_release_skips_mic_close() {
-        use crate::protocol::v10::ProtocolV10;
 
         tokio::time::pause();
 
@@ -1451,4 +1472,88 @@ mod tests {
         let result = session.await.unwrap();
         assert!(result.is_ok());
     }
+    // ── Chromecast: START_SEARCH beside AUDIO_START must not close ──────
+
+    #[tokio::test]
+    async fn test_hold_to_talk_start_search_does_not_close_stream() {
+        tokio::time::pause();
+
+        let (device, mut ctrl) = mock_device();
+        let (audio_tx, _audio_rx) = tokio_mpsc::channel(64);
+        let (state_tx, mut state_rx) = tokio::sync::watch::channel(State::Connected);
+
+        let timeouts = SessionTimeouts {
+            frame_timeout: Duration::ZERO,
+            keepalive: Duration::ZERO,
+        };
+
+        // The Chromecast Voice Remote reports HoldToTalk and opens the stream
+        // itself, then sends START_SEARCH beside every press.
+        let caps = Capabilities {
+            version: ProtocolVersion::V1_0,
+            codecs: Codecs::ADPCM_16KHZ,
+            interaction_model: InteractionModel::HoldToTalk,
+            audio_frame_size: AudioFrameSize(240),
+        };
+        let mut protocol = ProtocolV10::new();
+        protocol.on_caps_resp(&caps).unwrap();
+
+        let ctl = device.ctl_notifications().await.unwrap();
+        let rx = device.rx_notifications().await.unwrap();
+        let events = device.connection_events().await.unwrap();
+        let streams = BleStreams { ctl, rx, events };
+
+        let session = tokio::spawn(async move {
+            run_session(
+                &device,
+                &mut protocol,
+                streams,
+                SessionConfig {
+                    audio_tx,
+                    timeouts: &timeouts,
+                    command_rx: None,
+                    state_tx: Some(&state_tx),
+                    consumer_rx: None,
+                    mic_on_demand: false,
+                },
+            )
+            .await
+        });
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(wait_for_state(&mut state_rx, State::Connected, Duration::from_millis(10)).await);
+
+        // The remote starts the stream itself.
+        ctrl.ctl_tx
+            .send(vec![CTL_AUDIO_START, 0x03, 0x01, 0x00])
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(wait_for_state(&mut state_rx, State::Streaming, Duration::from_millis(10)).await);
+
+        // ...and follows it with START_SEARCH one millisecond later. This is the
+        // pattern that used to close the stream on its own press.
+        ctrl.ctl_tx.send(vec![CTL_START_SEARCH]).unwrap();
+        tokio::time::advance(Duration::from_millis(2)).await;
+
+        // Still streaming, and nothing was sent to the remote.
+        let cmds = try_recv_all_commands(&mut ctrl.commands_rx).await;
+        assert!(
+            cmds.is_empty(),
+            "START_SEARCH beside AUDIO_START must not close the mic, got: {cmds:?}"
+        );
+        assert!(
+            wait_for_state(&mut state_rx, State::Streaming, Duration::from_millis(10)).await,
+            "state left Streaming after a hold-to-talk START_SEARCH"
+        );
+
+        // The real end of the press is AUDIO_STOP with reason=HttButtonRelease.
+        ctrl.ctl_tx.send(vec![CTL_AUDIO_STOP, 0x02]).unwrap();
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(wait_for_state(&mut state_rx, State::Connected, Duration::from_millis(10)).await);
+
+        ctrl.event_tx.send(DeviceConnectionEvent::Disconnected).unwrap();
+        let result = session.await.unwrap();
+        assert!(result.is_ok());
+    }
+
 }
