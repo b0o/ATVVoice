@@ -50,6 +50,7 @@ pub struct AtvvChars {
     pub tx: Characteristic,
     pub rx: Characteristic,
     pub ctl: Characteristic,
+    pub tx_write_op: WriteOp,
 }
 
 impl std::fmt::Debug for AtvvChars {
@@ -58,6 +59,7 @@ impl std::fmt::Debug for AtvvChars {
             .field("tx", &"<Characteristic>")
             .field("rx", &"<Characteristic>")
             .field("ctl", &"<Characteristic>")
+            .field("tx_write_op", &self.tx_write_op)
             .finish()
     }
 }
@@ -74,12 +76,11 @@ impl BleDevice for BluerDevice<'_> {
     fn write_command(&self, data: &[u8]) -> BleFut<'_, ()> {
         let data = data.to_vec();
         Box::pin(async move {
-            // TX characteristic has the 'write' flag (not 'write-without-response'),
-            // so we must use ATT Write Request (WriteOp::Request) instead of the
-            // default WriteOp::Command (ATT Write Command). Remotes silently ignore
-            // Write Commands on characteristics that only support Write Request.
+            // Use the write op advertised by the TX characteristic: some remotes
+            // only expose 'write' (ATT Write Request), while others like Chromecast
+            // only expose 'write-without-response' (ATT Write Command).
             self.chars.tx.write_ext(&data, &bluer::gatt::remote::CharacteristicWriteRequest {
-                op_type: WriteOp::Request,
+                op_type: self.chars.tx_write_op,
                 ..Default::default()
             }).await?;
             Ok(())
@@ -187,6 +188,20 @@ pub async fn find_atvv_device(
     anyhow::bail!("BLE discovery stream ended without finding an ATVV device (adapter may have been removed)")
 }
 
+/// Pick the ATT write type the TX characteristic actually supports.
+///
+/// GATT lets a characteristic advertise `write` (ATT Write Request, acknowledged),
+/// `write-without-response` (ATT Write Command, unacknowledged), or both. Writing
+/// with an op the characteristic does not advertise fails with
+/// `org.bluez.Error.NotPermitted`, so the device's own flags decide.
+fn tx_write_op_for(write: bool, write_without_response: bool) -> WriteOp {
+    if write && !write_without_response {
+        WriteOp::Request
+    } else {
+        WriteOp::Command
+    }
+}
+
 /// Resolve the three ATVV GATT characteristics from a connected device.
 pub async fn resolve_chars(device: &Device) -> Result<AtvvChars> {
     let mut tx = None;
@@ -209,10 +224,21 @@ pub async fn resolve_chars(device: &Device) -> Result<AtvvChars> {
         break; // Found the ATVV service; no need to check other services.
     }
 
+    let tx = tx.context("ATVV TX characteristic not found")?;
+    let flags = tx.flags().await?;
+    let tx_write_op = tx_write_op_for(flags.write, flags.write_without_response);
+    tracing::debug!(
+        "ATVV TX write op: {:?} (write={}, write_without_response={})",
+        tx_write_op,
+        flags.write,
+        flags.write_without_response
+    );
+
     Ok(AtvvChars {
-        tx: tx.context("ATVV TX characteristic not found")?,
+        tx,
         rx: rx.context("ATVV RX characteristic not found")?,
         ctl: ctl.context("ATVV CTL characteristic not found")?,
+        tx_write_op,
     })
 }
 
@@ -291,4 +317,27 @@ pub async fn vendor_handshake(device: &Device) -> Result<Option<crate::atvv::Ble
     // Return the ff02 stream so the caller can hold it alive for the session.
     // Dropping it would call StopNotify and reset the remote's ATVV-ready state.
     Ok(ff02_stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tx_write_op_for;
+    use bluer::gatt::WriteOp;
+
+    #[test]
+    fn write_without_response_only_uses_command() {
+        // Chromecast Voice Remote advertises only "write-without-response".
+        assert_eq!(tx_write_op_for(false, true), WriteOp::Command);
+    }
+
+    #[test]
+    fn write_only_uses_request() {
+        // Philips URMT26RST004 advertises only "write".
+        assert_eq!(tx_write_op_for(true, false), WriteOp::Request);
+    }
+
+    #[test]
+    fn both_flags_prefer_command() {
+        assert_eq!(tx_write_op_for(true, true), WriteOp::Command);
+    }
 }
